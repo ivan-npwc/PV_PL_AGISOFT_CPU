@@ -1,0 +1,19 @@
+{
+ "task": "seal_refine",
+ "backbone": "resnet34",
+ "in_channels": 4,
+ "crop_rule": "seal bounding box + 150 px on each side, at level-1 tile scale",
+ "alt_p": 0.5,
+ "alt_fmax": 3.5,
+ "trained_on": "GPU NVIDIA GeForce RTX 5080 Laptop GPU (15.9 ГБ), torch 2.12.0.dev20260407+cu128, CUDA 12.8",
+ "val_metrics": {
+  "iou": 0.9378,
+  "iou_prior": 0.8786,
+  "bf": 0.5943,
+  "bf_prior": 0.3393,
+  "score": 0.7661
+ },
+ "epoch": 49,
+ "input": "float32 0..1, NCHW, RGB + coarse mask (0/1); H and W multiples of 32",
+ "output": "logits (N,1,H,W); mask = sigmoid > 0.5"
+}

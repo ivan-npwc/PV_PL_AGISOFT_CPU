@@ -1,0 +1,22 @@
+{
+ "task": "water_land",
+ "classes": {
+  "1": "land",
+  "0": "water"
+ },
+ "backbone": "resnet18",
+ "train_size": 512,
+ "train_note": "drone frame 1024x1024 shrunk to train_size; zoom 0.5-2",
+ "alt_p": 0.5,
+ "alt_fmax": 3.0,
+ "trained_on": "GPU NVIDIA GeForce RTX 5080 Laptop GPU (15.9 ГБ), torch 2.12.0.dev20260407+cu128, CUDA 12.8",
+ "val_metrics": {
+  "iou": 0.8954,
+  "iou_water": 0.8791,
+  "miou": 0.8872,
+  "score": 0.8872
+ },
+ "epoch": 23,
+ "input": "float32 0..1, NCHW, RGB; H and W multiples of 32",
+ "output": "logits (N,1,H,W); mask = sigmoid > 0.5"
+}

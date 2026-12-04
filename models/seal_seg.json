@@ -1,0 +1,17 @@
+{
+ "classes": [
+  "seal"
+ ],
+ "train_imgsz": 640,
+ "infer_imgsz": 1280,
+ "train_tile_px": 1024,
+ "seal_len_px_train_tile_median": 501,
+ "seal_len_px_train_tile_max": 843,
+ "source_weights": "/home/ivan/TRAIN/TRAIN_GPU/RESULTS_GPU/runs/seal_seg_gpu/weights/best.pt",
+ "base_model": "/home/ivan/TRAIN/TRAIN_GPU/seal_tools/yolo26n-seg.pt",
+ "draft": false,
+ "trained_on": "GPU NVIDIA GeForce RTX 5080 Laptop GPU (15.9 ГБ), torch 2.12.0.dev20260407+cu128, CUDA 12.8",
+ "val_mask_mAP50": 0.9347,
+ "val_mask_mAP50_95": 0.6993,
+ "val_box_mAP50": 0.9351
+}

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# prediction outputs on images
+*_pred.jpg
+*_pred.json
+*_pred.csv
+# ONNX models are large (~60 MB): keep them in Git LFS (git lfs track "*.onnx") or uncomment the line below
+# *.onnx
