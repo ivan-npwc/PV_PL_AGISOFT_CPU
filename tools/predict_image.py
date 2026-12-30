@@ -53,6 +53,9 @@ def main():
     ap.add_argument("--water-res-mm", type=float, default=100)
     ap.add_argument("--no-water", action="store_true")
     ap.add_argument("--drop-in-water", action="store_true", help="remove seals in water (default: only flag on_land=0)")
+    ap.add_argument("--drop-at-edge", action="store_true",
+                    help="remove contours that touch the image border, as the plugin does at the edge of the "
+                         "orthomosaic (default: only flag at_edge=1)")
     ap.add_argument("--no-refine", action="store_true")
     ap.add_argument("--only-water", action="store_true", help="only model 1 (land/water)")
     ap.add_argument("--threads", type=int, default=0)
@@ -67,6 +70,7 @@ def main():
     rgb = imread(args.image)
     params = {"seal_len_m": args.seal_len_m, "conf": args.conf, "use_water": not args.no_water,
               "water_res_m": args.water_res_mm / 1000.0, "drop_in_water": args.drop_in_water,
+              "drop_at_edge": args.drop_at_edge,
               "use_refine": not args.no_refine, "threads": args.threads}
     pipe = SealPipeline(args.models, params)
     res_m = pipe.r_tile if args.tile else args.res_mm / 1000.0
@@ -116,7 +120,7 @@ def main():
         rows.append({"id": n, "x_px": round(float(c[0]), 1), "y_px": round(float(c[1]), 1),
                      "conf": round(s["conf"], 3), "length_m": round(s["length_m"], 3),
                      "width_m": round(s["width_m"], 3), "area_m2": round(s["area_m2"], 4),
-                     "refined": int(s["refined"]), "on_land": int(s["on_land"]),
+                     "refined": int(s["refined"]), "on_land": int(s["on_land"]), "at_edge": int(s["at_edge"]),
                      "polygon_px": to_px(s["world"]).tolist()})
     out_dir = args.out or os.path.dirname(os.path.abspath(args.image))
     os.makedirs(out_dir, exist_ok=True)
@@ -127,10 +131,10 @@ def main():
                   f, ensure_ascii=False, indent=1)
     with open(base + ".csv", "w", newline="", encoding="utf-8-sig") as f:
         wr = csv.writer(f, delimiter=";")
-        wr.writerow(["id", "x_px", "y_px", "conf", "length_m", "width_m", "area_m2", "refined", "on_land"])
+        wr.writerow(["id", "x_px", "y_px", "conf", "length_m", "width_m", "area_m2", "refined", "on_land", "at_edge"])
         for r in rows:
             wr.writerow([r[k] for k in ("id", "x_px", "y_px", "conf", "length_m", "width_m", "area_m2",
-                                        "refined", "on_land")])
+                                        "refined", "on_land", "at_edge")])
     print("Seals: %d. Files: %s.jpg / .json / .csv" % (len(rows), base))
 
 

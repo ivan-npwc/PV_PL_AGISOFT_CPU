@@ -85,6 +85,22 @@ def raster_poly(poly, shape, offset=(0.0, 0.0)):
     return m
 
 
+def near_no_image(alpha, poly, margin_px):
+    """Is there a pixel without image (alpha 0) inside the polygon or closer than margin_px to it.
+    alpha — (H, W) uint8, poly — Nx2 in the same pixels; pixels outside the array are not looked at."""
+    import cv2
+    H, W = alpha.shape[:2]
+    m = max(0, int(math.ceil(margin_px)))
+    x0 = max(0, int(math.floor(poly[:, 0].min())) - m - 1); y0 = max(0, int(math.floor(poly[:, 1].min())) - m - 1)
+    x1 = min(W, int(math.ceil(poly[:, 0].max())) + m + 2); y1 = min(H, int(math.ceil(poly[:, 1].max())) + m + 2)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    mask = raster_poly(poly, (y1 - y0, x1 - x0), (x0, y0))
+    if m > 0:
+        mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * m + 1, 2 * m + 1)))
+    return bool(np.logical_and(mask > 0, alpha[y0:y1, x0:x1] == 0).any())
+
+
 def measure(poly_px, res_m):
     """Area, length and width (minimum rotated rectangle), meters."""
     import cv2

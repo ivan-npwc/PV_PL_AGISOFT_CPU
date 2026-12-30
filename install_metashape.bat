@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 rem Installs numpy, onnxruntime, opencv into Metashape's built-in Python
-rem and registers the seal plugins 2D and 3D (loader in the Metashape autostart scripts folder).
+rem and registers the seal plugins Build, 2D, 3D and Scale (loader in the Metashape autostart scripts folder).
 rem If Metashape is in Program Files: right click - Run as administrator.
 set "MSPY="
 for %%P in ("%ProgramFiles%\Agisoft\Metashape Pro\python\python.exe" "%ProgramFiles%\Agisoft\Metashape Professional\python\python.exe" "%ProgramFiles%\Agisoft\Metashape\python\python.exe") do (
@@ -30,5 +30,5 @@ if errorlevel 1 (
 )
 "%MSPY%" "%~dp0tools\selfcheck.py"
 echo.
-echo Done. Restart Metashape: menu "Seals" will appear with two plugins, 2D and 3D.
+echo Done. Restart Metashape: menu "Seals" will appear with four tools: Build, 2D, 3D and Scale.
 pause

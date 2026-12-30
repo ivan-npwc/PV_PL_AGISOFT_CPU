@@ -13,13 +13,13 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LOADER = '''# -*- coding: utf-8 -*-
-# Loader of the Seals plugins 2D and 3D (PV_PL, CPU). Created by install_plugin.py - delete this file to disable.
+# Loader of the Seals plugins Build, 2D and 3D (PV_PL, CPU). Created by install_plugin.py - delete this file to disable.
 import sys
 REPO = {repo!r}
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 try:
-    import metashape_plugin  # noqa: F401  (adds the "Seals" menu: 2D and 3D)
+    import metashape_plugin  # noqa: F401  (adds the "Seals" menu: Build, 2D and 3D)
 except Exception as e:
     import traceback
     traceback.print_exc()

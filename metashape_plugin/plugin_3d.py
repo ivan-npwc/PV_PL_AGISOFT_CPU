@@ -40,7 +40,7 @@ APP = "Seals3D"
 BODIES_PREFIX = "Seals 3D bodies"
 UI_DEFAULTS = {"only_selected": False, "write_attrs": True, "lines3d": True, "bodies": True, "body_step_cm": 2.0,
                "qa_png": True,
-               "last_layer": "", "last_source": ""}
+               "last_layer": "", "last_source": "", "all_blocks": True}
 
 
 # =====================================================================
@@ -102,11 +102,8 @@ def surface_sources(chunk):
 
 
 def _dem_res_m(dem):
-    r = float(dem.resolution)
-    if _crs_kind(dem.crs) == "geographic":
-        lat = math.radians((dem.top + dem.bottom) / 2.0)
-        r *= 111320.0 * max(0.05, math.cos(lat))
-    return r
+    from metashape_plugin.resolution import raster_res_m
+    return raster_res_m(dem)
 
 
 def _work_crs(chunk, shapes_crs, polys_src):
@@ -277,7 +274,7 @@ class DemSurface(object):
 # =====================================================================
 #                                run
 # =====================================================================
-def run_measure(chunk, layer_group, source, params, ui, progress=None, log=print):
+def run_measure(chunk, layer_group, source, params, ui, progress=None, log=print, folder=None):
     """layer_group: shape group (or None = shapes without a group); source: (kind, object, label)."""
     import numpy as np
     from pvpl import morpho3d as m3
@@ -323,37 +320,77 @@ def run_measure(chunk, layer_group, source, params, ui, progress=None, log=print
             sinfo = {"source": "dem", "dem_res_m": round(surf.res, 4)}
         sinfo["label"] = slabel
         t_meas = time.time()
-        results, profiles, tiles, bodies = [], [], [], []
         r_near = params["ring_out_m"] * 1.6 + 0.3
-        for n, k in enumerate(targets):
+        fix = bool(params.get("fix_rings", True))
+
+        def measure(k, tpl=None):
+            """One seal -> everything kept for the outputs (the heavy grids are not kept)."""
             P = polys[k]
             bx = boxes[k]
             others = [polys[j] for j in range(len(polys)) if j != k and boxes[j][0] < bx[2] + r_near and
                       boxes[j][2] > bx[0] - r_near and boxes[j][1] < bx[3] + r_near and boxes[j][3] > bx[1] - r_near]
-            sh = items[k][0]
-            label = sh.label or "seal_%d" % (k + 1)
+            label = items[k][0].label or "seal_%d" % (k + 1)
             try:
-                m, prof, dbg = m3.measure_seal(P, others, surf, params)
+                m, prof, dbg = m3.measure_seal(P, others, surf, params, template=tpl)
             except Exception as e:
                 log("Seals 3D: %s not measured (%s)" % (label, e))
                 m, prof, dbg = {"status": "bad", "flags": "error: %s" % e}, [], None
             m["_k"], m["_label"] = k, label
-            results.append(m)
-            for r in prof:
-                profiles.append(dict(r, label=label))
+            it = {"m": m, "prof": [dict(r, label=label) for r in prof], "tile": None, "body": None,
+                  "feat": dbg["feat"] if dbg is not None else None}
             if ui.get("qa_png") and dbg is not None:
-                tiles.append(m3.render_qa(dbg, m, label[:24]))
+                it["tile"] = m3.render_qa(dbg, m, label[:24])
             if ui.get("lines3d") and dbg is not None:
                 m["_lines"] = m3.seal_lines_3d(dbg, m)
             if ui.get("bodies") and dbg is not None:
                 bv, bf, bc = m3.seal_body_mesh(dbg, float(ui.get("body_step_cm", 2.0)) / 100.0)
                 if len(bf):
-                    bodies.append((bv, bf, bc))
+                    it["body"] = (bv, bf, bc)
+            return it
+
+        # pass 1: every seal as measured
+        span = 0.6 if fix else 0.85
+        per = []
+        for n, k in enumerate(targets):
+            per.append(measure(k))
             if n % 5 == 0 or n == len(targets) - 1:
                 el = time.time() - t_meas
-                report(0.1 + 0.85 * (n + 1) / len(targets),
+                report(0.1 + span * (n + 1) / len(targets),
                        "Measuring seals: %d of %d\nElapsed %d s, remaining ~%d s"
-                       % (n + 1, len(targets), time.time() - t0, el / (n + 1) * (len(targets) - n - 1)))
+                       % (n + 1, len(targets), time.time() - t0,
+                          el / (n + 1) * (len(targets) - n - 1) * (1.3 if fix else 1.0)))
+        # pass 2: site ring template -> synthetic rings where a seal differs from it
+        tpl, n_fixed, n_whole = None, 0, 0
+        if fix:
+            tpl = m3.build_ring_template([it["feat"] for it in per], params)
+            if tpl is None:
+                log("Seals 3D: too few well measured seals for a ring template (need %d); rings not replaced"
+                    % m3.RING_MIN_SEALS)
+            else:
+                redo = []
+                for n, it in enumerate(per):
+                    if it["feat"] is None or it["m"].get("status") == "bad":
+                        continue
+                    plan = m3.ring_fix_plan(it["feat"], tpl, params)
+                    if plan["replace"].any():
+                        redo.append(n)
+                    else:
+                        m3.annotate_with_plan(it["m"], it["prof"], plan)
+                for q, n in enumerate(redo):
+                    per[n] = measure(targets[n], tpl)
+                    whole = "synthetic_body" in per[n]["m"].get("flags", "")
+                    n_whole += int(whole)
+                    n_fixed += int(per[n]["m"].get("rings_fixed", 0) > 0 and not whole)
+                    if q % 5 == 0 or q == len(redo) - 1:
+                        report(0.1 + span + (0.85 - span) * (q + 1) / len(redo),
+                               "Synthetic rings from the site template (%d seals): %d of %d seals"
+                               % (tpl["n_seals"], q + 1, len(redo)))
+                log("Seals 3D: ring template from %d seals; synthetic rings: %d seals in part, %d seals whole"
+                    % (tpl["n_seals"], n_fixed, n_whole))
+        results = [it["m"] for it in per]
+        profiles = [r for it in per for r in it["prof"]]
+        tiles = [it["tile"] for it in per if it["tile"] is not None]
+        bodies = [it["body"] for it in per if it["body"] is not None]
         if kind == "dem":
             sinfo.update(exports=surf.n_exports, t_export_s=round(surf.t_export, 1))
     finally:
@@ -363,12 +400,20 @@ def run_measure(chunk, layer_group, source, params, ui, progress=None, log=print
              "n_polygons": len(polys), "n_measured": len(results), "t_total_s": round(time.time() - t0, 1),
              "t_measure_s": round(time.time() - t_meas, 1), "surface": sinfo,
              "crs": getattr(wcrs, "name", str(wcrs)), "shift": shift}
+    from metashape_plugin import resolution as RES
+    stats["scale"] = RES.scale_check(chunk)
     for s in ("ok", "warn", "bad"):
         stats["n_" + s] = sum(1 for m in results if m.get("status") == s)
     for key in ("L_3D_dorsal_m", "L_axis_m", "W_max_m", "H_max_m", "V_hf_m3", "M_est_kg"):
         v = [m[key] for m in results if key in m and m.get("status") != "bad"]
         stats["median_" + key] = round(float(np.median(v)), 4) if v else None
-    out = _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, ui, stats, bodies, log)
+    stats["rings"] = ({"template_seals": tpl["n_seals"], "seals_fixed": n_fixed, "seals_whole": n_whole,
+                       "sections_fixed": int(sum(m.get("rings_fixed", 0) for m in results)),
+                       "tolerance": params.get("fix_tol"), "whole_tolerance": params.get("fix_whole_tol")}
+                      if tpl is not None else
+                      {"template_seals": 0, "note": "switched off" if not fix else "too few seals for a template"})
+    out = _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, ui, stats, bodies, log, tpl,
+                         folder=folder)
     out["stats"] = stats
     return out
 
@@ -381,13 +426,79 @@ def _fmt(v):
     return str(v)
 
 
-def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, ui, stats, bodies=(), log=print):
+def block_inputs(chunk):
+    """(newest "Seals ..." layer, active surface) of a block chunk, or None if it has no seal layer yet."""
+    layers = [l for l in seal_layers(chunk) if l[1].startswith("Seals") and "coarse" not in l[1].lower()
+              and "3D" not in l[1]]
+    srcs = surface_sources(chunk)
+    if not layers or not srcs:
+        return None
+    return layers[0], srcs[0]
+
+
+def measure_blocks(blocks, params, ui, progress=None, log=print):
+    """3D measurements in every block chunk (newest "Seals ..." layer on the block's own model), then
+    seals3d_all_blocks.csv and profiles_all_blocks.csv with a "block" column (labels 02_seal_5 ...).
+    Since 2D kept in each block only the seals of its core, every seal is measured once."""
+    stamp = datetime.datetime.now()
+    top = results_dir("3D", stamp)
+    out, skipped = [], []
+    todo = [(b, block_inputs(b)) for b in blocks]
+    todo = [(b, x) for b, x in todo if x is not None] or []
+    skipped = [b.label for b in blocks if block_inputs(b) is None]
+    for k, (blk, (layer, src)) in enumerate(todo):
+        def prog(frac, text, k=k, blk=blk):
+            return progress is None or progress((k + frac) / float(len(todo)),
+                                                "Block %d of %d (%s). %s" % (k + 1, len(todo), blk.label, text))
+        res = run_measure(blk, layer[0], src, params, ui, prog, log, folder=os.path.join(top, blk.label))
+        res["layer_label"], res["surface_label"] = layer[1], src[2]
+        out.append((blk, res))
+    merged = {}
+    for name, key in (("seals3d_all_blocks.csv", "csv"), ("profiles_all_blocks.csv", "profiles")):
+        path = os.path.join(top, name)
+        head = None
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            wr = csv.writer(f, delimiter=";")
+            for blk, res in out:
+                tag = blk.label.split("_")[0]
+                if not res.get(key) or not os.path.exists(res[key]):
+                    continue
+                with open(res[key], encoding="utf-8-sig") as g:
+                    rd = csv.reader(g, delimiter=";")
+                    h = next(rd, None)
+                    if h is None:
+                        continue
+                    if head is None:
+                        head = ["block"] + h
+                        wr.writerow(head)
+                    li = h.index("label") if "label" in h else None
+                    for row in rd:
+                        if li is not None and li < len(row):
+                            row[li] = "%s_%s" % (tag, row[li])
+                        wr.writerow([blk.label] + row)
+        merged[key] = path
+    n = sum(r["stats"].get("n_measured", 0) for _, r in out)
+    with open(os.path.join(top, "run.json"), "w", encoding="utf-8") as f:
+        json.dump({"tool": "Seals 3D (all blocks)", "time": stamp.isoformat(timespec="seconds"),
+                   "project": Metashape.app.document.path or "", "params": params, "skipped": skipped,
+                   "blocks": [{"chunk": b.label, "layer": r["layer_label"], "surface": r["surface_label"],
+                               "folder": os.path.basename(r["folder"]), "stats": r["stats"]} for b, r in out]},
+                  f, ensure_ascii=False, indent=1, default=str)
+    return {"blocks": out, "skipped": skipped, "folder": top, "csv": merged.get("csv"),
+            "profiles": merged.get("profiles"), "n": n}
+
+
+def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, ui, stats, bodies=(), log=print,
+                   tpl=None, folder=None):
     import numpy as np
     from pvpl import morpho3d as m3
     shapes = chunk.shapes
     scrs = shapes.crs if shapes.crs is not None else chunk.crs
     stamp = datetime.datetime.now()
-    folder = results_dir("3D", stamp)           # all files of this run: <project>_seals/3D_<time>/
+    if folder:                                  # a block of an all-blocks run
+        os.makedirs(folder, exist_ok=True)
+    else:
+        folder = results_dir("3D", stamp)       # all files of this run: <project>_seals/3D_<time>/
     wgs = None
     try:
         wgs = Metashape.CoordinateSystem("EPSG::4326")
@@ -411,6 +522,7 @@ def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, 
             for a, c, f in (("L3D_m", "L_3D_dorsal_m", "%.3f"), ("Lax_m", "L_axis_m", "%.3f"),
                             ("Wmax_m", "W_max_m", "%.3f"), ("Hmax_m", "H_max_m", "%.3f"),
                             ("V_m3", "V_hf_m3", "%.4f"), ("M_kg", "M_est_kg", "%.1f"),
+                            ("fixed3d", "rings_fixed_frac", "%.2f"),
                             ("status3d", "status", "%s"), ("flags3d", "flags", "%s")):
                 if c in m:
                     try:
@@ -425,10 +537,25 @@ def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, 
         wr.writerows(rows)
     with open(out["profiles"], "w", newline="", encoding="utf-8-sig") as f:
         wr = csv.writer(f, delimiter=";")
-        wr.writerow(["label", "s_m", "s_rel", "width_m", "height_m", "section_area_m2"])
+        wr.writerow(["label", "s_m", "s_rel", "width_m", "height_m", "section_area_m2",
+                     "height_raw_m", "height_expected_m", "fixed"])
         for r in profiles:
             wr.writerow([r["label"], "%.3f" % r["s_m"], "%.4f" % r["s_rel"], "%.4f" % r["width_m"],
-                         "%.4f" % r["height_m"], "%.5f" % r["section_area_m2"]])
+                         "%.4f" % r["height_m"], "%.5f" % r["section_area_m2"],
+                         _fmt(float(r.get("height_raw_m", r["height_m"]))),
+                         _fmt(float(r.get("height_expected_m", float("nan")))), int(r.get("fixed", 0))])
+    if tpl is not None:
+        head, trows = m3.template_table(tpl)
+        out["template_csv"] = os.path.join(folder, "ring_template.csv")
+        with open(out["template_csv"], "w", newline="", encoding="utf-8-sig") as f:
+            wr = csv.writer(f, delimiter=";")
+            wr.writerow(head)
+            wr.writerows([[_fmt(v) for v in r] for r in trows])
+        try:
+            out["template_png"] = os.path.join(folder, "ring_template.png")
+            _write_png(out["template_png"], m3.render_template(tpl))
+        except Exception as e:
+            log("Seals 3D: ring template picture not written (%s)" % e)
     if tiles:
         per = 64
         for s in range(0, len(tiles), per):
@@ -465,6 +592,14 @@ def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, 
                    "input_layer": stats.get("input_layer"), "params": params,
                    "options": {k: v for k, v in ui.items() if not k.startswith("last_")}, "stats": stats,
                    "layers_3d": out.get("layers"), "bodies_model": out.get("model"),
+                   "ring_template": ({"n_seals": tpl["n_seals"], "n_candidates": tpl["n_candidates"],
+                                      "site_fatness": round(tpl.get("c_site", 1.0), 3),
+                                      "fatness_spread_log": round(tpl.get("c_spread", float("nan")), 3),
+                                      "median_seal_L_m": round(tpl["L_med"], 3), "median_seal_W_m": round(tpl["W_med"], 3),
+                                      "a_exp": tpl["a_exp"], "s_rel": [round(float(v), 3) for v in tpl["grid"]],
+                                      "k_median": [round(float(v), 4) for v in tpl["K"]],
+                                      "sigma_log": [round(float(v), 4) for v in tpl["sigma"]]}
+                                     if tpl is not None else None),
                    "columns": list(m3.COLUMNS), "files": files},
                   f, ensure_ascii=False, indent=1, default=str)
     return out
@@ -472,14 +607,18 @@ def _write_results(chunk, items, results, profiles, tiles, wcrs, shift, params, 
 
 LINE_GROUPS = (("outline", "Seals 3D outlines", (255, 255, 0, 255)),
                ("back", "Seals 3D back lines + Hmax", (255, 40, 40, 255)),
-               ("sections", "Seals 3D section rings", (255, 0, 255, 255)))
+               ("sections", "Seals 3D section rings", (255, 0, 255, 255)),
+               ("synthetic", "Seals 3D synthetic rings", (255, 140, 0, 255)))   # only if any ring was replaced
 
 
 def _add_3d_lines(shapes, results, wcrs, scrs, shift, stamp):
     """3D polylines (with heights) in shape groups: visible in the Model view and the Ortho view."""
     import numpy as np
     groups = {}
+    any_syn = any(name.endswith("_syn") for m in results for name, _ in (m.get("_lines") or []))
     for key, name, color in LINE_GROUPS:
+        if key == "synthetic" and not any_syn:
+            continue
         g = shapes.addGroup()
         g.label = "%s %s" % (name, stamp.strftime("%Y-%m-%d %H:%M"))
         try:
@@ -498,7 +637,8 @@ def _add_3d_lines(shapes, results, wcrs, scrs, shift, stamp):
         for name, P in lines:
             Q = tf(np.asarray(P) + sh0)
             sh = shapes.addShape()
-            sh.group = groups["outline" if name == "outline" else ("back" if name in ("back", "Hmax") else "sections")]
+            sh.group = groups["outline" if name == "outline" else ("back" if name in ("back", "Hmax") else
+                              ("synthetic" if name.endswith("_syn") else "sections"))]
             sh.label = "%s_%s" % (m["_label"], name)
             sh.geometry = Metashape.Geometry.LineString([Metashape.Vector([float(a), float(b), float(c)]) for a, b, c in Q])
     return [g.label for g in groups.values()]
@@ -708,6 +848,8 @@ def show_dialog():
         message(title, "No active chunk.", warning=True)
         return
     layers = seal_layers(chunk)
+    from metashape_plugin.plugin_build import block_chunks
+    blocks = [b for b in block_chunks(Metashape.app.document) if block_inputs(b) is not None]
     sources = surface_sources(chunk)
     has_bodies = any((m.label or "").startswith(BODIES_PREFIX) for m in _models(chunk))
     has_lines = bool(_latest_3d_groups(chunk))
@@ -727,7 +869,8 @@ def show_dialog():
     bt_site.setEnabled(has_site)
     bt_body.setEnabled(has_bodies)
     bt_site.setToolTip("Shows the site model with the newest 3D lines: yellow outlines, red back lines, "
-                       "magenta section rings" if has_lines else "Shows the site model (no 3D lines yet)")
+                       "magenta section rings, orange synthetic rings" if has_lines else
+                       "Shows the site model (no 3D lines yet)")
     bt_body.setToolTip("Shows the newest \"%s ...\" model, shaded (colour = height above ground), "
                        "with the section rings" % BODIES_PREFIX
                        if has_bodies else "No seal bodies yet - run Measure with \"3D model of seal bodies\" on")
@@ -737,6 +880,10 @@ def show_dialog():
     # --- measurement
     gm = QtWidgets.QGroupBox("Measure")
     form = QtWidgets.QFormLayout(gm)
+    from metashape_plugin import resolution as RES
+    seal_len = RES.seal_length_m()
+    lb_res = QtWidgets.QLabel(); lb_res.setWordWrap(True); lb_res.setTextFormat(QtCore.Qt.RichText)
+    form.addRow(lb_res)
     cb_layer = QtWidgets.QComboBox()
     for _, label, n in layers:
         cb_layer.addItem("%s  [%d polygons]" % (label, n))
@@ -744,6 +891,16 @@ def show_dialog():
         cb_layer.setCurrentIndex(default_layer_index(layers, o["last_layer"]))
     else:
         cb_layer.addItem("(no polygon layers - run the 2D plugin first)")
+    cb_blocks = QtWidgets.QCheckBox("all %d blocks of the model project (%s ... %s): the newest \"Seals\" layer on "
+                                    "each block's own model" % (len(blocks), blocks[0].label[:2], blocks[-1].label[:2])
+                                    if blocks else "")
+    cb_blocks.setVisible(bool(blocks))
+    own = bool(layers) and bool(surface_sources(chunk))
+    cb_blocks.setChecked(bool(blocks) and (o.get("all_blocks", True) or not own))
+    cb_blocks.setEnabled(bool(blocks) and own)
+    cb_blocks.setToolTip("2D kept in each block only the seals with the centre in its core, so every seal is measured\n"
+                         "once; seals3d_all_blocks.csv and profiles_all_blocks.csv combine the blocks.")
+    form.addRow(cb_blocks)
     form.addRow("Seal polygons (2D masks):", cb_layer)
     cb_src = QtWidgets.QComboBox()
     for _, _, label in sources:
@@ -778,9 +935,35 @@ def show_dialog():
     row2 = QtWidgets.QHBoxLayout(); row2.addWidget(cb_body); row2.addStretch(1)
     row2.addWidget(QtWidgets.QLabel("mesh step, cm:")); row2.addWidget(sp_bstep)
     form.addRow(row2)
+    cb_fix = QtWidgets.QCheckBox("replace section rings that differ from the site template (synthetic rings)")
+    cb_fix.setChecked(o["fix_rings"])
+    cb_fix.setToolTip("All seals of the layer give the average course of the section rings for this site.\n"
+                      "Where a seal's section is flatter (or higher) than expected for this seal at that place\n"
+                      "(its own outline width and fatness), the ring is replaced by a synthetic one; a seal\n"
+                      "flattened as a whole gets synthetic rings along the whole body (typical fatness of the site).\n"
+                      "The measurements are recomputed; raw values stay in the table (H_max_raw_m, V_hf_raw_m3).")
+    sp_tol = dspin(10, 80, 5, 0, o["fix_tol"] * 100)
+    sp_tol.setToolTip("Minimum difference of the section height from the expected one. Where the seals of the\n"
+                      "site naturally differ more (head, flippers) the tolerance is wider automatically;\n"
+                      "upwards it is twice as wide (a poor model flattens a body, it rarely raises it).")
+    row3 = QtWidgets.QHBoxLayout(); row3.addWidget(cb_fix); row3.addStretch(1)
+    row3.addWidget(QtWidgets.QLabel("by more than, %:")); row3.addWidget(sp_tol)
+    form.addRow(row3)
+    sp_whole = dspin(5, 90, 5, 0, o["fix_whole_tol"] * 100)
+    sp_whole.setToolTip("A seal whose fatness (section heights for its widths, relative to the site template)\n"
+                        "is lower than the typical one of the site by more than this is taken as flattened as a\n"
+                        "whole: all its rings become synthetic, with the typical fatness of the site.")
+    row4 = QtWidgets.QHBoxLayout(); row4.addSpacing(24)
+    row4.addWidget(QtWidgets.QLabel("whole seal synthetic if flatter than the site's typical one by more than, %:"))
+    row4.addStretch(1); row4.addWidget(sp_whole)
+    form.addRow(row4)
+    cb_fix.toggled.connect(sp_tol.setEnabled)
+    cb_fix.toggled.connect(sp_whole.setEnabled)
+    sp_tol.setEnabled(cb_fix.isChecked()); sp_whole.setEnabled(cb_fix.isChecked())
     cb_png = QtWidgets.QCheckBox("save QA pictures (height maps)"); cb_png.setChecked(o["qa_png"])
     form.addRow(cb_png)
     lb = QtWidgets.QLabel(); lb.setWordWrap(True)
+    lb.setMinimumHeight(lb.fontMetrics().lineSpacing() * 4 + 6)
     form.addRow(lb)
     top.addWidget(gm)
 
@@ -790,12 +973,27 @@ def show_dialog():
     bt_reload.setToolTip("Re-read the plugin files after an update, without restarting Metashape")
     bt_run = QtWidgets.QPushButton("Measure")
     bt_run.setDefault(True)
-    bt_run.setEnabled(bool(layers) and bool(sources))
+    bt_run.setEnabled((bool(layers) and bool(sources)) or bool(blocks))
     bt_close = QtWidgets.QPushButton("Close")
     bottom.addWidget(bt_reload); bottom.addStretch(1); bottom.addWidget(bt_run); bottom.addWidget(bt_close)
     top.addLayout(bottom)
 
     def refresh(*_):
+        try:
+            if blocks and cb_blocks.isChecked():
+                lb_res.setText("Project resolution: " + RES.check_blocks(
+                    blocks, seal_len, need2d=False, surface_of=lambda b: block_inputs(b)[1][:2])[0])
+            else:
+                src = sources[cb_src.currentIndex()][:2] if sources else None
+                lb_res.setText("Project resolution: " + RES.check(chunk, seal_len, surface=src, need2d=False).html())
+            cb_layer.setEnabled(not cb_blocks.isChecked())
+            cb_src.setEnabled(not cb_blocks.isChecked())
+        except Exception as e:
+            lb_res.setText("Resolution check failed: %s" % e)
+        if blocks and cb_blocks.isChecked():
+            lb.setText("Each block is measured on its own model (exported once per block); every seal once, since 2D "
+                       "kept in each block the seals of its core.\nseals3d_all_blocks.csv combines the blocks.")
+            return
         if not sources:
             lb.setText("A model (mesh) or a DEM of this chunk is needed for 3D measurements.")
             return
@@ -811,6 +1009,7 @@ def show_dialog():
         action["do"] = what
         dlg.accept() if what == "measure" else dlg.reject()
     cb_src.currentIndexChanged.connect(refresh)
+    cb_blocks.toggled.connect(refresh)
     cb_body.toggled.connect(refresh)
     bt_site.clicked.connect(lambda: close_with("view_site"))
     bt_body.clicked.connect(lambda: close_with("view_bodies"))
@@ -834,12 +1033,26 @@ def show_dialog():
     if sp_rout.value() <= sp_rin.value() + 5:
         message(title, "The outer ring offset must be at least 5 cm larger than the inner one.", warning=True)
         return
-    layer = layers[cb_layer.currentIndex()]
-    source = sources[cb_src.currentIndex()]
+    use_blocks = bool(blocks) and cb_blocks.isChecked()
+    o["all_blocks"] = cb_blocks.isChecked() if blocks else o.get("all_blocks", True)
+    if use_blocks:
+        from metashape_plugin.plugin_2d import confirm_blocks
+        if not confirm_blocks(blocks, seal_len, title, "Measure anyway", need2d=False,
+                              surface_of=lambda b: block_inputs(b)[1][:2]):
+            return
+        layer = (None, o["last_layer"], 0)
+        source = (None, None, o["last_source"])
+    else:
+        layer = layers[cb_layer.currentIndex()]
+        source = sources[cb_src.currentIndex()]
+        from metashape_plugin.plugin_2d import confirm_resolution
+        if not confirm_resolution(chunk, seal_len, title, "Measure anyway", need2d=False, surface=source[:2]):
+            return
     o.update(grid_m=sp_grid.value() / 100.0, ring_in_m=sp_rin.value() / 100.0, ring_out_m=sp_rout.value() / 100.0,
              step_m=sp_step.value() / 100.0, density_kg_m3=sp_den.value(), only_selected=cb_sel.isChecked(),
              write_attrs=cb_attr.isChecked(), lines3d=cb_l3d.isChecked(), bodies=cb_body.isChecked(),
              body_step_cm=sp_bstep.value(), qa_png=cb_png.isChecked(),
+             fix_rings=cb_fix.isChecked(), fix_tol=sp_tol.value() / 100.0, fix_whole_tol=sp_whole.value() / 100.0,
              last_layer=layer[1], last_source=source[2])
     save_opts(APP, o)
     params = {k: o[k] for k in DEFAULTS_3D}
@@ -855,6 +1068,32 @@ def show_dialog():
         QtWidgets.QApplication.processEvents()
         return not prog.wasCanceled()
 
+    if use_blocks:
+        try:
+            allres = measure_blocks(blocks, params, ui, progress)
+        except Exception as e:
+            prog.finish()
+            import traceback
+            traceback.print_exc()
+            message(title, "Stopped." if isinstance(e, Cancelled) else "Error: %s" % e, warning=True)
+            return
+        prog.finish()
+        per = "\n".join("  %s: %d seals measured (ok %d, warn %d, bad %d) - layer \"%s\", %s" % (
+            b.label, r["stats"]["n_measured"], r["stats"]["n_ok"], r["stats"]["n_warn"], r["stats"]["n_bad"],
+            r["layer_label"], r["surface_label"]) for b, r in allres["blocks"])
+        tt = sum(r["stats"].get("t_total_s", 0) for _, r in allres["blocks"])
+        scale = RES.scale_line(RES.pick_scale(r["stats"].get("scale") for _, r in allres["blocks"]))
+        msg = ("Measured: %d seals in %d blocks - each seal once (2D kept the seals of each block's core)\n%s%s\n%s\n"
+               "Results folder:\n%s\n  seals3d_all_blocks.csv, profiles_all_blocks.csv - all blocks together\n"
+               "  <block>\\ - each block: seals3d.csv, profiles.csv, QA pictures, bodies.ply\n\nTime: %.1f min"
+               % (allres["n"], len(allres["blocks"]), per,
+                  "\n  without a \"Seals\" layer (run 2D first): %s" % ", ".join(allres["skipped"])
+                  if allres["skipped"] else "", scale + "\n" if scale else "", allres["folder"], tt / 60.0))
+        print(msg)
+        write_text(os.path.join(allres["folder"], "summary.txt"), msg)
+        show_results(title, msg, allres["folder"])
+        return
+
     try:
         res = run_measure(chunk, layer[0], source, params, ui, progress)
     except Exception as e:
@@ -868,15 +1107,24 @@ def show_dialog():
     med = lambda k, f: (f % s["median_" + k]) if s.get("median_" + k) is not None else "-"
     files = ["seals3d.csv - one row per seal", "profiles.csv - width/height/section every %g cm" % (params["step_m"] * 100)]
     if res["png"]:
-        files.append("qa_01.png - height maps for checking")
+        files.append("qa_01.png - height maps for checking (orange strokes = synthetic rings)")
+    if res.get("template_csv"):
+        files.append("ring_template.png / .csv - the site ring template")
     if res.get("bodies_ply"):
         files.append("bodies.ply - seal bodies (georeferenced)")
     files.append("run.json - parameters, summary.txt - this text")
-    msg = ("Measured: %d seals (ok %d, warn %d, bad %d)\n"
-           "Medians: length 3D %s m, width %s m, height %s m, volume %s m3, mass %s kg\n\n"
-           "Results folder:\n%s\n  %s\n\n"
-           "In the project: attributes on \"%s\"%s%s\n"
-           "Surface: %s\nTime: %.1f min"
+    rg = s.get("rings", {})
+    rings_txt = ("Synthetic rings (template from %d seals): in part %d seals, whole body %d seals\n"
+                 % (rg["template_seals"], rg["seals_fixed"], rg["seals_whole"])
+                 if rg.get("template_seals") else
+                 ("Synthetic rings: not used (%s)\n" % rg.get("note", "")))
+    scale = RES.scale_line(s.get("scale"))
+    msg = (("Measured: %d seals (ok %d, warn %d, bad %d)\n"
+            "Medians: length 3D %s m, width %s m, height %s m, volume %s m3, mass %s kg\n"
+            + rings_txt.replace("%", "%%") + (scale.replace("%", "%%") + "\n" if scale else "") + "\n"
+            "Results folder:\n%s\n  %s\n\n"
+            "In the project: attributes on \"%s\"%s%s\n"
+            "Surface: %s\nTime: %.1f min")
            % (s["n_measured"], s["n_ok"], s["n_warn"], s["n_bad"],
               med("L_3D_dorsal_m", "%.2f"), med("W_max_m", "%.2f"), med("H_max_m", "%.2f"),
               med("V_hf_m3", "%.3f"), med("M_est_kg", "%.0f"),

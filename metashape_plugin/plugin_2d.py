@@ -7,7 +7,7 @@ The orthomosaic is read straight from the project: Metashape does not expose its
 Python, so the plugin exports large blocks to a temp folder, reads and deletes them.
 
 Output: polygon layer "Seals ..." (one polygon per seal; attributes conf, length_m, width_m,
-area_m2, refined, on_land), optional "Land ..." and coarse-contour layers, CSV/KML/JSON next to
+area_m2, refined, on_land, at_edge, view_deg, side_view), optional "Land ..." and coarse-contour layers, CSV/KML/JSON next to
 the project. The "Seals ..." layer is the input of the 3D plugin (plugin_3d).
 
 Menu: "Seals/2D: Detect seals on orthomosaic (CPU)..."
@@ -22,13 +22,15 @@ import sys
 import tempfile
 import time
 
-from metashape_plugin.common import (REPO, Metashape, _is_geographic, _qt, _read_world_file, check_deps, dspin,
+from metashape_plugin.common import (REPO, Metashape, _is_geographic, _qt, _read_world_file, _transform_poly,
+                                     check_deps, dspin,
                                      exec_dialog, load_opts, main_window, make_progress, message, reload_code,
-                                     results_dir, save_opts, show_results, write_text)
+                                     result_box, results_dir, save_opts, show_results, write_text)
 
 MENU = "Seals/2D: Detect seals on orthomosaic (CPU)..."
 APP = "SealsCPU"   # QSettings name (kept from earlier versions: remembered dialog values stay)
-UI_DEFAULTS = {"models_dir": os.path.join(REPO, "models"), "only_selected": False, "coarse_layer": False}
+UI_DEFAULTS = {"models_dir": os.path.join(REPO, "models"), "only_selected": False, "coarse_layer": False,
+               "all_blocks": True}
 
 
 # =====================================================================
@@ -92,10 +94,14 @@ class MetashapeOrthoReader(object):
         out = np.zeros((h, w, 4), np.uint8)
         o = self.ortho
         xmax, ymin = xmin + w * rx, ymax - h * ry
-        cx0, cx1 = max(xmin, o.left), min(xmax, o.right)   # empty outside the orthomosaic
-        cy0, cy1 = max(ymin, o.bottom), min(ymax, o.top)
-        if cx1 <= cx0 or cy1 <= cy0:
-            return out
+        if min(xmax, o.right) <= max(xmin, o.left) or min(ymax, o.top) <= max(ymin, o.bottom):
+            return out                                      # empty outside the orthomosaic
+        # exportRaster can return a raster one pixel smaller than the region asked for. Two blocks side by
+        # side would then have an empty line between them, so a margin of 2 pixels is exported around the
+        # block; the block itself is cut out below by the world file.
+        m = 2
+        cx0, cx1 = max(xmin - m * rx, o.left), min(xmax + m * rx, o.right)
+        cy0, cy1 = max(ymin - m * ry, o.bottom), min(ymax + m * ry, o.top)
         self.n_exports += 1
         path = os.path.join(self.tmpdir, "blk_%05d.tif" % self.n_exports)
         t = time.time()
@@ -178,6 +184,34 @@ class MetashapeOrthoReader(object):
 # =====================================================================
 #                           run and output
 # =====================================================================
+def block_label(chunk):
+    try:
+        from metashape_plugin.plugin_build import BLOCK_KEY, meta_get
+        b = meta_get(chunk, BLOCK_KEY)
+        return "%s (block %s)" % (chunk.label, b) if b else None
+    except Exception:
+        return None
+
+
+def block_core_poly(chunk, crs):
+    """Core polygon of a block chunk (built by the Build plugin) in `crs`, or None."""
+    try:
+        import numpy as np
+        from metashape_plugin.plugin_build import block_core
+        bc = block_core(chunk)
+        if bc is None:
+            return None
+        wkt, ring = bc
+        if crs is None or wkt == crs.wkt:
+            pts = ring
+        else:
+            pts = _transform_poly(ring, Metashape.CoordinateSystem(wkt), crs)
+        return np.array(pts, np.float64)
+    except Exception as e:
+        print("Seals 2D: block core not used (%s)" % e)
+        return None
+
+
 def _selected_polygons(chunk, crs):
     import numpy as np
     polys = []
@@ -204,7 +238,7 @@ def _selected_polygons(chunk, crs):
     return polys
 
 
-def run_on_chunk(chunk, params, ui_opts, progress=None, log=print):
+def run_on_chunk(chunk, params, ui_opts, progress=None, log=print, folder=None):
     """Full run for a chunk + layers and table. Returns the result dict."""
     from pvpl import SealPipeline
     ortho = chunk.orthomosaic
@@ -221,6 +255,9 @@ def run_on_chunk(chunk, params, ui_opts, progress=None, log=print):
     region = _selected_polygons(chunk, crs) if ui_opts.get("only_selected") else None
     if ui_opts.get("only_selected") and not region:
         raise RuntimeError("No polygons selected.")
+    core = block_core_poly(chunk, crs)
+    if core is not None and not region:
+        region = [core]          # a block of a model project: only seals with the centre in its core
     tmp = tempfile.mkdtemp(prefix="pvpl_")
     try:
         reader = MetashapeOrthoReader(chunk, tmp, upm)
@@ -229,8 +266,79 @@ def run_on_chunk(chunk, params, ui_opts, progress=None, log=print):
         shutil.rmtree(tmp, ignore_errors=True)
     res["stats"].update(exports=reader.n_exports, t_export_s=round(reader.t_export, 1),
                         ortho_res_mm=round(ortho.resolution * 1000, 2))
-    _write_results(chunk, crs, res, params, ui_opts)
+    if core is not None:
+        from pvpl.geometry import point_in_polys
+        keep = [s for s in res["seals"] if point_in_polys(float(s["x"]), float(s["y"]), [core])]
+        res["stats"]["block"] = block_label(chunk)
+        res["stats"]["outside_block_core"] = len(res["seals"]) - len(keep)
+        res["seals"] = keep
+    from metashape_plugin import resolution as RES
+    res["stats"]["scale"] = RES.scale_check(chunk)
+    try:
+        angles = RES.view_angles(chunk, [(float(s["x"]), float(s["y"])) for s in res["seals"]], crs)
+    except Exception as e:
+        log("Seals 2D: angles of view not found: %s" % e)
+        angles = [None] * len(res["seals"])
+    for s, a in zip(res["seals"], angles):
+        s["view_deg"], s["side_view"] = a, a is not None and a > RES.MAX_VIEW_DEG
+    res["stats"].update(view_limit_deg=RES.MAX_VIEW_DEG, side_view=sum(1 for s in res["seals"] if s["side_view"]))
+    _write_results(chunk, crs, res, params, ui_opts, folder)
+    res["crs"] = crs
     return res
+
+
+def run_blocks(blocks, params, ui_opts, progress=None, log=print):
+    """2D detection in every block chunk of a model project (Build plugin) one after another.
+    Each block keeps only the seals with the centre in its core, so together every seal is found
+    once. Each block gets its own "Seals ..." layer and folder; the top folder gets the combined
+    seals_all_blocks.csv / .kml. Returns {"blocks": [(chunk, res)], "folder", "csv", "kml", "n"}."""
+    stamp = datetime.datetime.now()
+    top = results_dir("2D", stamp)
+    out = []
+    for k, blk in enumerate(blocks):
+        def prog(stage, done, total, n, k=k, blk=blk):
+            return progress is None or progress(stage, done, total, n, k, len(blocks), blk.label)
+        res = run_on_chunk(blk, params, ui_opts, prog, log, folder=os.path.join(top, blk.label))
+        out.append((blk, res))
+    allseals, names, crs = [], [], None
+    rows = []
+    for blk, res in out:
+        crs = crs or res.get("crs")
+        tag = blk.label.split("_")[0]
+        for n, sl in enumerate(res["seals"], 1):
+            allseals.append(sl)
+            names.append("%s_seal_%d" % (tag, n))
+            rows.append([blk.label, n, "%s_seal_%d" % (tag, n), "%.6f" % sl["x"], "%.6f" % sl["y"], "%.3f" % sl["conf"],
+                         "%.3f" % sl["length_m"], "%.3f" % sl["width_m"], "%.4f" % sl["area_m2"],
+                         int(sl["refined"]), int(sl["on_land"]), int(sl["at_edge"]), _deg(sl), int(sl["side_view"])])
+    csv_path = os.path.join(top, "seals_all_blocks.csv")
+    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
+        wr = csv.writer(f, delimiter=";")
+        wr.writerow(["block", "id", "label", "x", "y", "conf", "length_m", "width_m", "area_m2", "refined", "on_land",
+                     "at_edge", "view_deg", "side_view"])
+        wr.writerows(rows)
+    kml = os.path.join(top, "seals_all_blocks.kml")
+    ok = _write_kml(kml, {"seals": allseals, "land_polys": []}, crs, "Seals, all blocks", names) if crs else False
+    with open(os.path.join(top, "run.json"), "w", encoding="utf-8") as f:
+        json.dump({"tool": "Seals 2D (all blocks)", "time": stamp.isoformat(timespec="seconds"),
+                   "project": Metashape.app.document.path or "", "params": params,
+                   "blocks": [{"chunk": b.label, "layer": r.get("layer"), "seals": len(r["seals"]),
+                               "folder": os.path.basename(r["folder"]), "stats": r["stats"]} for b, r in out]},
+                  f, ensure_ascii=False, indent=1, default=str)
+    return {"blocks": out, "folder": top, "csv": csv_path, "kml": kml if ok else None, "n": len(allseals)}
+
+
+def _deg(s):
+    """The angle of view of a seal for the attributes and tables ("" if unknown)."""
+    return "%.1f" % s["view_deg"] if s.get("view_deg") is not None else ""
+
+
+def _side_line(n, limit):
+    """Seals seen only from the side, in words, for the result window and summary.txt ("" if there are none)."""
+    if not n:
+        return ""
+    return ("Seen only from the side (side_view = 1): %d. No photo saw them within %g degrees of the vertical: count "
+            "them, but do not use their lengths.\n" % (n, limit))
 
 
 def _to_shape_crs(pts, crs, shapes):
@@ -274,7 +382,7 @@ def _to_wgs84(pts, crs):
         return None
 
 
-def _write_kml(path, res, crs, title):
+def _write_kml(path, res, crs, title, names=None):
     """Seal polygons (+ land) as KML: File > Import > Import Shapes in Metashape, or Google Earth."""
     from xml.sax.saxutils import escape
 
@@ -298,10 +406,11 @@ def _write_kml(path, res, crs, title):
             return False
         data = "".join('<Data name="%s"><value>%s</value></Data>' % (k, v) for k, v in (
             ("conf", "%.3f" % s["conf"]), ("length_m", "%.3f" % s["length_m"]), ("width_m", "%.3f" % s["width_m"]),
-            ("area_m2", "%.4f" % s["area_m2"]), ("refined", int(s["refined"])), ("on_land", int(s["on_land"]))))
-        out.append("<Placemark><name>seal_%d</name><styleUrl>#seal</styleUrl><ExtendedData>%s</ExtendedData>"
+            ("area_m2", "%.4f" % s["area_m2"]), ("refined", int(s["refined"])), ("on_land", int(s["on_land"])),
+            ("at_edge", int(s["at_edge"])), ("view_deg", _deg(s)), ("side_view", int(s["side_view"]))))
+        out.append("<Placemark><name>%s</name><styleUrl>#seal</styleUrl><ExtendedData>%s</ExtendedData>"
                    "<Polygon><outerBoundaryIs><LinearRing><coordinates>%s</coordinates></LinearRing></outerBoundaryIs>"
-                   "</Polygon></Placemark>" % (n, data, r))
+                   "</Polygon></Placemark>" % (names[n - 1] if names else "seal_%d" % n, data, r))
     out.append("</Folder>")
     if res.get("land_polys"):
         out.append("<Folder><name>Land</name><visibility>0</visibility>")
@@ -318,7 +427,7 @@ def _write_kml(path, res, crs, title):
     return True
 
 
-def _write_results(chunk, crs, res, params, ui_opts):
+def _write_results(chunk, crs, res, params, ui_opts, folder=None):
     if chunk.shapes is None:
         chunk.shapes = Metashape.Shapes()
         chunk.shapes.crs = chunk.crs if chunk.crs is not None else crs
@@ -338,18 +447,24 @@ def _write_results(chunk, crs, res, params, ui_opts):
     for n, s in enumerate(seals, 1):
         _add_polygon(shapes, g, "seal_%d" % n, s["world"], crs, {
             "conf": "%.3f" % s["conf"], "length_m": "%.3f" % s["length_m"], "width_m": "%.3f" % s["width_m"],
-            "area_m2": "%.4f" % s["area_m2"], "refined": "%d" % s["refined"], "on_land": "%d" % s["on_land"]})
+            "area_m2": "%.4f" % s["area_m2"], "refined": "%d" % s["refined"], "on_land": "%d" % s["on_land"],
+            "at_edge": "%d" % s["at_edge"], "view_deg": _deg(s), "side_view": "%d" % s["side_view"]})
     res["layer"] = g.label
     # all files of this run in its own folder: <project>_seals/2D_<time>/
-    folder = results_dir("2D", stamp)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    else:
+        folder = results_dir("2D", stamp)
     res["folder"] = folder
     res["csv"] = os.path.join(folder, "seals.csv")
     with open(res["csv"], "w", newline="", encoding="utf-8-sig") as f:
         wr = csv.writer(f, delimiter=";")
-        wr.writerow(["id", "x", "y", "conf", "length_m", "width_m", "area_m2", "refined", "on_land"])
+        wr.writerow(["id", "x", "y", "conf", "length_m", "width_m", "area_m2", "refined", "on_land", "at_edge",
+                     "view_deg", "side_view"])
         for n, s in enumerate(seals, 1):
             wr.writerow([n, "%.6f" % s["x"], "%.6f" % s["y"], "%.3f" % s["conf"], "%.3f" % s["length_m"],
-                         "%.3f" % s["width_m"], "%.4f" % s["area_m2"], int(s["refined"]), int(s["on_land"])])
+                         "%.3f" % s["width_m"], "%.4f" % s["area_m2"], int(s["refined"]), int(s["on_land"]),
+                         int(s["at_edge"]), _deg(s), int(s["side_view"])])
     kml = os.path.join(folder, "seals.kml")
     res["kml"] = kml if _write_kml(kml, res, crs, res["layer"]) else None
     files = sorted(set(os.listdir(folder)) | {"run.json", "summary.txt"})
@@ -365,6 +480,44 @@ def _write_results(chunk, crs, res, params, ui_opts):
 # =====================================================================
 #                              dialog
 # =====================================================================
+def confirm_resolution(chunk, seal_len, title, go, need2d=True, surface=None):
+    """Resolution check before a 2D/3D run: True to go on. If the project is not detailed enough
+    for seals (2D orthomosaic or the 3D surface), asks: build the model / go anyway / close."""
+    from metashape_plugin import resolution as RES
+    rep = RES.check(chunk, seal_len, surface=surface, need2d=need2d)
+    bad = [k for k, lv in (("2D detection", rep.level2d if need2d else "good"),
+                           ("3D measurements", rep.level3d)) if lv in ("insufficient", "missing")]
+    print(rep.text())
+    if not bad:
+        return True
+    txt = ("The project is not detailed enough for %s of seals:\n\n%s\n\n"
+           "\"Seals/0: Build 3D model for seal measurements\" builds what is missing "
+           "(depth maps, mesh, orthomosaic) and checks the result." % (" and ".join(bad), rep.text()))
+    choice = result_box(title, txt, ["Build 3D model...", go])
+    if choice == "Build 3D model...":
+        from metashape_plugin import plugin_build
+        plugin_build.show_dialog()
+        return False
+    return choice == go
+
+
+def confirm_blocks(blocks, seal_len, title, go, need2d=True, surface_of=None):
+    """Resolution check of all blocks before a run: True to go on."""
+    from metashape_plugin import resolution as RES
+    _, text, bad = RES.check_blocks(blocks, seal_len, need2d=need2d, surface_of=surface_of)
+    print(text)
+    if not bad:
+        return True
+    txt = ("Not detailed enough in %d of %d blocks:\n%s\n\n%s" % (
+        len(set(b for b, _ in bad)), len(blocks), ", ".join("%s (%s)" % x for x in bad), text))
+    choice = result_box(title, txt, ["Build 3D model...", go])
+    if choice == "Build 3D model...":
+        from metashape_plugin import plugin_build
+        plugin_build.show_dialog()
+        return False
+    return choice == go
+
+
 def show_dialog():
     QtCore, QtWidgets = _qt()
     title = "Seals 2D"
@@ -373,9 +526,16 @@ def show_dialog():
     from pvpl import DEFAULTS
     parent = main_window()
     chunk = Metashape.app.document.chunk
-    if chunk is None or chunk.orthomosaic is None:
-        message(title, "The active chunk has no orthomosaic.", warning=True)
+    from metashape_plugin.plugin_build import block_chunks
+    blocks = [b for b in block_chunks(Metashape.app.document) if getattr(b, "orthomosaic", None) is not None]
+    if (chunk is None or chunk.orthomosaic is None) and not blocks:
+        if result_box(title, "The active chunk has no orthomosaic.\n\n\"Seals/0: Build 3D model for seal "
+                             "measurements\" builds the depth maps, mesh and orthomosaic.",
+                      ["Build 3D model..."]) == "Build 3D model...":
+            from metashape_plugin import plugin_build
+            plugin_build.show_dialog()
         return
+    info = chunk if chunk is not None and chunk.orthomosaic is not None else blocks[0]   # for the labels
     o = load_opts(APP, dict(DEFAULTS, **UI_DEFAULTS))
     if not os.path.isdir(o["models_dir"]):
         o["models_dir"] = UI_DEFAULTS["models_dir"]
@@ -383,7 +543,14 @@ def show_dialog():
 
     dlg = QtWidgets.QDialog(parent)
     dlg.setWindowTitle("Seals 2D: detect seals on orthomosaic (CPU)")
+    dlg.setMinimumWidth(600)
     top = QtWidgets.QVBoxLayout(dlg)
+    from metashape_plugin import resolution as RES
+    g_res = QtWidgets.QGroupBox("Project resolution (2D detection and later 3D measurements)")
+    v_res = QtWidgets.QVBoxLayout(g_res)
+    lb_res = QtWidgets.QLabel(); lb_res.setWordWrap(True); lb_res.setTextFormat(QtCore.Qt.RichText)
+    v_res.addWidget(lb_res)
+    top.addWidget(g_res)
     form = QtWidgets.QFormLayout()
     top.addLayout(form)
     ed_dir = QtWidgets.QLineEdit(o["models_dir"]); bt_dir = QtWidgets.QPushButton("…")
@@ -404,6 +571,11 @@ def show_dialog():
     form.addRow(cb_drop)
     cb_land = QtWidgets.QCheckBox("   add \"Land\" layer (to check model 1)"); cb_land.setChecked(o["land_layer"])
     form.addRow(cb_land)
+    cb_edge = QtWidgets.QCheckBox("remove contours cut by the image edge (otherwise only flag at_edge=1)")
+    cb_edge.setChecked(o["drop_at_edge"])
+    cb_edge.setToolTip("A contour that touches the edge of the orthomosaic, or a hole in it, is a piece of an object:\n"
+                       "often not a whole seal, and it cannot be measured.")
+    form.addRow(cb_edge)
     cb_ref = QtWidgets.QCheckBox("Model 3: refine contours"); cb_ref.setChecked(o["use_refine"])
     form.addRow(cb_ref)
     cb_coarse = QtWidgets.QCheckBox("   add coarse contours layer (model 2)"); cb_coarse.setChecked(o["coarse_layer"])
@@ -411,9 +583,19 @@ def show_dialog():
     sp_thr = QtWidgets.QSpinBox(); sp_thr.setRange(0, 256); sp_thr.setValue(o["threads"])
     sp_thr.setSpecialValueText("all cores")
     form.addRow("CPU threads:", sp_thr)
+    cb_blocks = QtWidgets.QCheckBox("all %d blocks of the model project (%s ... %s), one after another"
+                                    % (len(blocks), blocks[0].label[:2], blocks[-1].label[:2]) if blocks else "")
+    cb_blocks.setChecked(bool(blocks) and (o["all_blocks"] or chunk is None or chunk.orthomosaic is None))
+    cb_blocks.setEnabled(bool(blocks) and chunk is not None and chunk.orthomosaic is not None)
+    cb_blocks.setToolTip("Each block keeps only the seals with the centre in its core, so over all blocks every seal\n"
+                         "is found once; every block gets its own \"Seals ...\" layer, and seals_all_blocks.csv /\n"
+                         "seals_all_blocks.kml combine them.")
+    cb_blocks.setVisible(bool(blocks))
+    form.insertRow(0, cb_blocks)
     cb_sel = QtWidgets.QCheckBox("only inside selected polygons"); cb_sel.setChecked(o["only_selected"])
     form.addRow(cb_sel)
     lb = QtWidgets.QLabel(); lb.setWordWrap(True)
+    lb.setMinimumHeight(lb.fontMetrics().lineSpacing() * 3 + 6)
     form.addRow(lb)
     bottom = QtWidgets.QHBoxLayout()
     bt_reload = QtWidgets.QPushButton("Reload code")
@@ -426,17 +608,28 @@ def show_dialog():
 
     def refresh(*_):
         try:
+            if blocks and cb_blocks.isChecked():
+                lb_res.setText(RES.check_blocks(blocks, sp_len.value())[0])
+            else:
+                lb_res.setText(RES.check(info, sp_len.value()).html())
+        except Exception as e:
+            lb_res.setText("Resolution check failed: %s" % e)
+        try:
             from pvpl.models import load_meta
             m = load_meta(os.path.join(ed_dir.text(), "seal_seg.onnx"))
             r_tile = sp_len.value() / float(m.get("seal_len_px_train_tile_median", 501))
             r_seal = r_tile * float(m.get("train_tile_px", 1024)) / float(m.get("train_imgsz", 640))
-            ores = chunk.orthomosaic.resolution
+            ores = RES.raster_res_m(info.orthomosaic)    # metres also for a geographic orthomosaic
             names = [f for f in ("water_land.onnx", "seal_seg.onnx", "seal_refine.onnx")
                      if os.path.exists(os.path.join(ed_dir.text(), f))]
+            blk = None if (blocks and cb_blocks.isChecked()) else block_label(info)
             lb.setText("Orthomosaic %.1f mm/px. Seals detected at %.1f mm/px (x%.2f), contours at %.1f mm/px.\n"
-                       "Models in folder: %s%s" % (ores * 1000, r_seal * 1000, ores / r_seal, r_tile * 1000,
-                                                  ", ".join(names) or "none",
-                                                  " (draft)" if m.get("draft") else ""))
+                       "Models in folder: %s%s%s" % (ores * 1000, r_seal * 1000, ores / r_seal, r_tile * 1000,
+                                                    ", ".join(names) or "none",
+                                                    " (draft)" if m.get("draft") else "",
+                                                    "\n%s: only seals with the centre in this block's core are kept "
+                                                    "(the overlap is counted in the neighbouring block)." % blk
+                                                    if blk else ""))
         except Exception as e:
             lb.setText(str(e))
 
@@ -449,6 +642,7 @@ def show_dialog():
         action["do"] = what
         dlg.accept() if what == "detect" else dlg.reject()
     bt_dir.clicked.connect(browse); sp_len.valueChanged.connect(refresh)
+    cb_blocks.toggled.connect(refresh)
     bt_reload.clicked.connect(lambda: close_with("reload"))
     bt_run.clicked.connect(lambda: close_with("detect"))
     bt_close.clicked.connect(dlg.reject)
@@ -462,9 +656,17 @@ def show_dialog():
         return
     o.update(models_dir=ed_dir.text(), seal_len_m=sp_len.value(), conf=sp_conf.value(),
              use_water=cb_water.isChecked(), water_res_m=sp_wres.value() / 100.0, land_buffer_m=sp_buf.value(),
-             drop_in_water=cb_drop.isChecked(), land_layer=cb_land.isChecked(), use_refine=cb_ref.isChecked(),
-             coarse_layer=cb_coarse.isChecked(), threads=sp_thr.value(), only_selected=cb_sel.isChecked())
+             drop_in_water=cb_drop.isChecked(), drop_at_edge=cb_edge.isChecked(),
+             land_layer=cb_land.isChecked(), use_refine=cb_ref.isChecked(),
+             coarse_layer=cb_coarse.isChecked(), threads=sp_thr.value(), only_selected=cb_sel.isChecked(),
+             all_blocks=cb_blocks.isChecked() if blocks else o["all_blocks"])
+    use_blocks = bool(blocks) and cb_blocks.isChecked()
     save_opts(APP, o)
+    if use_blocks:
+        if not confirm_blocks(blocks, o["seal_len_m"], title, "Detect anyway"):
+            return
+    elif not confirm_resolution(chunk, o["seal_len_m"], title, "Detect anyway"):
+        return
     params = {k: o[k] for k in DEFAULTS}
     ui_opts = {k: o[k] for k in o if k not in DEFAULTS}
     ui_opts["land_layer"] = o["land_layer"]
@@ -475,16 +677,45 @@ def show_dialog():
     t0 = time.time()
     names = {"water": "Model 1: land/water", "seals": "Models 2-3: seals and contours"}
 
-    def progress(stage, done, total, n):
+    def progress(stage, done, total, n, k=0, nb=1, blabel=""):
         frac = done / float(max(1, total))
-        val = 0.15 * frac if stage == "water" else 0.15 + 0.85 * frac
+        val = (k + (0.15 * frac if stage == "water" else 0.15 + 0.85 * frac)) / float(nb)
         prog.setValue(int(val * 1000))
         el = time.time() - t0
         eta = el / val - el if val > 0.02 else 0
-        prog.setLabelText("%s\nWindows: %d of %d. Seals found: %d.\nElapsed %d min, remaining ~%d min."
-                          % (names.get(stage, stage), done, total, n, el / 60, eta / 60))
+        prog.setLabelText("%s%s\nWindows: %d of %d. Seals found: %d.\nElapsed %d min, remaining ~%d min."
+                          % ("Block %d of %d (%s). " % (k + 1, nb, blabel) if nb > 1 or blabel else "",
+                             names.get(stage, stage), done, total, n, el / 60, eta / 60))
         QtWidgets.QApplication.processEvents()
         return not prog.wasCanceled()
+
+    if use_blocks:
+        try:
+            allres = run_blocks(blocks, params, ui_opts, progress)
+        except Exception as e:
+            prog.finish()
+            import traceback
+            traceback.print_exc()
+            from pvpl.pipeline import Cancelled
+            message(title, "Stopped." if isinstance(e, Cancelled) else "Error: %s" % e, warning=True)
+            return
+        prog.finish()
+        per = "\n".join("  %s: %d seals (layer \"%s\")" % (b.label, len(r["seals"]), r["layer"])
+                         for b, r in allres["blocks"])
+        side = _side_line(sum(r["stats"].get("side_view", 0) for _, r in allres["blocks"]), RES.MAX_VIEW_DEG)
+        tt = sum(r["stats"].get("t_total_s", 0) for _, r in allres["blocks"])
+        scale = RES.scale_line(RES.pick_scale(r["stats"].get("scale") for _, r in allres["blocks"]))
+        msg = ("Seals: %d in %d blocks - each seal once, in the block whose core holds its centre\n%s\n%s\n"
+               "Results folder:\n%s\n  seals_all_blocks.csv / .kml - all blocks together\n"
+               "  <block>\\seals.csv, seals.kml - each block\n\nTime: %.1f min"
+               % (allres["n"], len(allres["blocks"]), per, side + (scale + "\n" if scale else ""), allres["folder"], tt / 60.0))
+        print(msg)
+        write_text(os.path.join(allres["folder"], "summary.txt"), msg)
+        actions = ["Measure these seals in 3D..."] if allres["n"] else []
+        if show_results(title, msg, allres["folder"], actions) == "Measure these seals in 3D...":
+            from metashape_plugin import plugin_3d
+            plugin_3d.show_dialog()
+        return
 
     try:
         res = run_on_chunk(chunk, params, ui_opts, progress)
@@ -497,10 +728,16 @@ def show_dialog():
         return
     prog.finish()
     st = res["stats"]
-    msg = ("Seals: %d (refined %d, removed in water %d)\nLayer: %s\n\n"
+    if st.get("block"):
+        res["layer"] = "%s\n%s: only seals with the centre in this block's core are kept (the others are " \
+                       "counted in the neighbouring blocks)" % (res["layer"], st["block"])
+    scale = RES.scale_line(st.get("scale"))
+    msg = ("Seals: %d (refined %d, removed in water %d, removed at the image edge %d)\nLayer: %s\n%s\n"
            "Results folder:\n%s\n  seals.csv - table, seals.kml - polygons (WGS 84), run.json - parameters\n\n"
            "Time: %.1f min (windows %d of %d, blocks %d, orthomosaic reading %.1f min)\nWater: %s"
-           % (len(res["seals"]), st.get("refined", 0), st.get("dropped_in_water", 0), res["layer"], res["folder"],
+           % (len(res["seals"]), st.get("refined", 0), st.get("dropped_in_water", 0), st.get("dropped_at_edge", 0),
+              res["layer"], _side_line(st.get("side_view", 0), RES.MAX_VIEW_DEG) + (scale + "\n" if scale else ""),
+              res["folder"],
               st["t_total_s"] / 60, st.get("windows_run", 0), st.get("windows_total", 0), st.get("blocks_read", 0),
               st.get("t_export_s", 0) / 60, st.get("water", "-")))
     print(msg)

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Shared helpers of the two Metashape plugins (plugin_2d, plugin_3d): Qt, progress window,
+Shared helpers of the Metashape plugins (plugin_build, plugin_2d, plugin_3d, plugin_scale): Qt, progress window,
 settings, coordinate systems, shapes, calling Metashape methods across versions, code reload.
 """
 import os
@@ -160,8 +160,10 @@ def exec_dialog(dlg):
 def reload_code():
     """Re-read pvpl and plugin files without restarting Metashape (used by the Reload code button)."""
     import importlib
-    for name in ("pvpl.models", "pvpl.geometry", "pvpl.readers", "pvpl.pipeline", "pvpl.morpho3d", "pvpl",
-                 "metashape_plugin.common", "metashape_plugin.plugin_2d", "metashape_plugin.plugin_3d"):
+    for name in ("pvpl.models", "pvpl.geometry", "pvpl.readers", "pvpl.pipeline", "pvpl.morpho3d", "pvpl.scale",
+                 "pvpl", "metashape_plugin.common", "metashape_plugin.resolution", "metashape_plugin.plugin_2d",
+                 "metashape_plugin.plugin_3d", "metashape_plugin.plugin_build", "metashape_plugin.scale_server",
+                 "metashape_plugin.plugin_scale"):
         if name in sys.modules:
             importlib.reload(sys.modules[name])
     import metashape_plugin
@@ -327,7 +329,7 @@ def _call_kw(fn, kw, required=("path",), log=print):
                 raise
             for k in bad:
                 kw.pop(k, None)
-            log("Seals 3D: %s() without %s (not supported by this Metashape version)" % (fn.__name__, ", ".join(bad)))
+            log("Seals: %s() without %s (not supported by this Metashape version)" % (fn.__name__, ", ".join(bad)))
     return fn(**kw)
 
 

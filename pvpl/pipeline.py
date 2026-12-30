@@ -18,7 +18,8 @@ import time
 
 import numpy as np
 
-from .geometry import mask_to_polygon, mask_to_polygons, measure, merge_duplicates, point_in_polys, raster_poly
+from .geometry import (mask_to_polygon, mask_to_polygons, measure, merge_duplicates, near_no_image, point_in_polys,
+                       raster_poly)
 from .models import RefineModel, SealModel, WaterModel
 
 DEFAULTS = {
@@ -31,6 +32,10 @@ DEFAULTS = {
     "land_buffer_m": 3.0,     # buffer around land: windows farther from land are skipped
     "drop_in_water": False,   # True — remove seals in water; False — only flag on_land=0
                               # (the draft model 1 sometimes takes dark seaweed-covered rocks for water)
+    "drop_at_edge": True,     # True — remove contours that touch the edge of the image (or a hole in it):
+                              # the object is cut there, so it is often not a whole seal and cannot be
+                              # measured; False — only flag at_edge=1
+    "edge_margin_m": 0.05,    # "touches the edge" = no image closer than this to the contour, m
     "land_layer": True,       # return land polygons (to check model 1)
     "min_water_extent_m": 30, # smaller areas: water model is skipped (not enough context)
     "use_refine": True,       # model 3: refine contours
@@ -218,7 +223,7 @@ class SealPipeline(object):
         S, nx, ny, kb = grid["stride"], grid["nx"], grid["ny"], grid["k"]
         pad_s = int(math.ceil((p["refine_margin_px"] + 16) / k_st))  # block padding for model 3 crops
         stats.update(windows_total=nx * ny, windows_run=0, blocks_read=0, refined=0, refine_fallback=0,
-                     dropped_in_water=0, stride=S, overlap=grid["overlap"])
+                     dropped_in_water=0, dropped_at_edge=0, stride=S, overlap=grid["overlap"])
 
         def win_ok(i, j):
             x0, y0 = left + i * S * rxs, top - j * S * rys
@@ -284,6 +289,9 @@ class SealPipeline(object):
             cx, cy = float(s["world"][:, 0].mean()), float(s["world"][:, 1].mean())
             if region_polys and not point_in_polys(cx, cy, region_polys):
                 continue
+            if s["at_edge"] and p["drop_at_edge"]:
+                stats["dropped_at_edge"] += 1
+                continue
             s["on_land"] = self._on_land(land, cx, cy)
             if not s["on_land"] and p["drop_in_water"]:
                 stats["dropped_in_water"] += 1
@@ -322,6 +330,8 @@ class SealPipeline(object):
                     if pf is not None:
                         poly_f, refined = pf + [x0, y0], True
             stats["refined" if refined else "refine_fallback"] += 1
+        at_edge = near_no_image(img_t[:, :, 3], poly_f, self.p["edge_margin_m"] / self.r_tile)
         world = np.stack([bxmin + (poly_f[:, 0] + 0.5) * rxt, bymax - (poly_f[:, 1] + 0.5) * ryt], 1)
         coarse_world = np.stack([bxmin + (poly_t[:, 0] + 0.5) * rxt, bymax - (poly_t[:, 1] + 0.5) * ryt], 1)
-        return {"world": world, "coarse_world": coarse_world, "conf": d["conf"], "refined": refined}
+        return {"world": world, "coarse_world": coarse_world, "conf": d["conf"], "refined": refined,
+                "at_edge": at_edge}

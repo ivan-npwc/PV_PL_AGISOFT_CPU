@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Installation check: packages, models, CPU speed, 3D measurements. No Metashape and no data needed.
+Installation check: packages, models, CPU speed, 3D measurements, scale transfer. No Metashape and no data needed.
 Run with any Python that has numpy/onnxruntime/opencv (including Metashape's built-in one):
   python tools/selfcheck.py [models_folder]
 """
@@ -62,6 +62,25 @@ def main():
         ok = ok and worst < 0.05
     except Exception as e:
         print("  3D measurements     ERROR: %s" % e); ok = False
+    try:  # scale transfer: the same ground enlarged by 3 % and turned must give the scale 1.03 back
+        from pvpl.scale import synthetic_check as scale_check
+        t = time.time()
+        got, exp, n = scale_check()
+        good = abs(got / exp - 1) < 0.002
+        print("  Scale transfer      %s, %.2f s  (scale %.4f/%.4f by %d control points)"
+              % ("OK" if good else "CHECK", time.time() - t, got, exp, n))
+        ok = ok and good
+    except Exception as e:
+        print("  Scale transfer      ERROR: %s" % e); ok = False
+    try:  # judgement of the scale: error up to 5 % is good; rods that disagree or a rough transfer decide nothing
+        from pvpl.scale import judge, rods_spread
+        want = [((1.006, 1.1, 0.7), True), ((0.954, 2.1, 2.8), True), ((1.138, 1.8, 2.9), False), ((0.603, 2.1, 2.2), False),
+                ((1.02, 8.1, 1.0), None), ((1.02, 1.1, 4.1), None), ((1.03, None, None), True)]
+        good = all(judge(*a)["ok"] is b for a, b in want) and abs(rods_spread(1.094, 0.0886) - 8.1) < 0.01
+        print("  Scale judgement     %s" % ("OK" if good else "CHECK"))
+        ok = ok and good
+    except Exception as e:
+        print("  Scale judgement     ERROR: %s" % e); ok = False
     print("All OK" if ok else "There are errors")
     return 0 if ok else 1
 

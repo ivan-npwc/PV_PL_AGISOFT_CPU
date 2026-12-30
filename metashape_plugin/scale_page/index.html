@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scale transfer: control points</title>
+<style>
+  :root { --bg: #1b1c1e; --bg2: #25272a; --bg3: #303338; --line: #3c4046; --tx: #e6e7e9; --tx2: #a4a8ae; --acc: #4da3ff; --ok: #34c759; --new: #ffd60a; --pred: #ff9f0a; --del: #8e8e93; --bad: #ff6961; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--tx); font: 13px/1.4 "Segoe UI", system-ui, -apple-system, Arial, sans-serif; display: flex; flex-direction: column; overflow: hidden; }
+  button, select, input, textarea { font: inherit; color: var(--tx); background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; }
+  button { padding: 4px 10px; cursor: pointer; white-space: nowrap; }
+  button:hover { border-color: var(--acc); }
+  button.pri { background: #1f5fa8; border-color: #2f7bd0; }
+  button:disabled { opacity: .45; cursor: default; }
+  select { padding: 4px 6px; max-width: 100%; }
+  header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--bg2); border-bottom: 1px solid var(--line); flex: 0 0 auto; flex-wrap: wrap; }
+  header b { font-size: 13px; margin-right: 4px; white-space: nowrap; }
+  header label { display: flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--tx2); cursor: pointer; }
+  header .grow { flex: 1 1 auto; }
+  #pairSel { flex: 1 1 240px; max-width: 470px; min-width: 180px; }
+  #progress { color: var(--tx2); white-space: nowrap; }
+  main { flex: 1 1 auto; display: flex; min-height: 0; }
+  .pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); position: relative; }
+  .pane.act .cap { box-shadow: inset 0 -2px 0 var(--acc); }
+  .cap { flex: 0 0 auto; padding: 4px 10px; background: var(--bg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cap .who { color: var(--tx2); text-transform: uppercase; font-size: 11px; letter-spacing: .04em; margin-right: 8px; }
+  .cap .ttl { font-weight: 600; }
+  .cap .sub { color: var(--tx2); margin-left: 8px; }
+  .cvw { flex: 1 1 auto; min-height: 0; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+  .badge { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.72); color: #fff; padding: 3px 8px; border-radius: 4px; pointer-events: none; display: none; }
+  .badge.on { display: block; }
+  aside { flex: 0 0 372px; display: flex; flex-direction: column; min-height: 0; background: var(--bg2); }
+  aside section { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  aside h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--tx2); font-weight: 600; }
+  #pairInfo { color: var(--tx2); }
+  #pairInfo .warn { color: var(--pred); }
+  table.num { width: 100%; border-collapse: collapse; }
+  table.num td { padding: 1px 0; vertical-align: baseline; }
+  table.num td:last-child { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; padding-left: 8px; }
+  table.num tr.big td { font-size: 15px; font-weight: 600; padding-top: 4px; }
+  table.num tr.dim td { color: var(--tx2); }
+  table.num tr.sep td { border-top: 1px solid var(--line); padding-top: 4px; }
+  .note { color: var(--tx2); font-size: 12px; }
+  .bad { color: var(--bad); }
+  .good { color: var(--ok); }
+  #ptsWrap { flex: 1 1 auto; min-height: 80px; overflow: auto; padding: 0; }
+  #ptsWrap h3 { padding: 8px 10px 0; }
+  table.pts { width: 100%; border-collapse: collapse; }
+  table.pts th { position: sticky; top: 0; background: var(--bg2); text-align: left; font-weight: 600; color: var(--tx2); padding: 3px 6px; border-bottom: 1px solid var(--line); font-size: 12px; }
+  table.pts td { padding: 3px 6px; border-bottom: 1px solid #2c2f33; white-space: nowrap; }
+  table.pts tr { cursor: pointer; }
+  table.pts tr:hover td { background: #2d3035; }
+  table.pts tr.sel td { background: #20446c; }
+  table.pts td.r, table.pts th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: baseline; }
+  .st-new .dot { background: var(--new); } .st-ok .dot { background: var(--ok); } .st-del .dot { background: var(--del); } .st-pred .dot { background: var(--pred); }
+  tr.st-del td { color: var(--del); text-decoration: line-through; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .row + .row { margin-top: 6px; }
+  .row button { flex: 1 1 auto; }
+  #note { width: 100%; resize: vertical; min-height: 30px; padding: 4px 6px; }
+  #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: rgba(10,10,10,.92); border: 1px solid var(--line); padding: 7px 14px; border-radius: 6px; display: none; z-index: 20; max-width: 80vw; }
+  #help { position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 30; display: none; align-items: center; justify-content: center; }
+  #help.on { display: flex; }
+  #help .box { background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px; max-width: 760px; max-height: 88vh; overflow: auto; }
+  #help h2 { margin: 0 0 8px; font-size: 16px; }
+  #help table { border-collapse: collapse; }
+  #help td { padding: 3px 10px 3px 0; vertical-align: top; }
+  #help td:first-child { white-space: nowrap; color: var(--new); }
+  #help p { margin: 8px 0; }
+  #todo { position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 30; display: none; align-items: center; justify-content: center; }
+  #todo.on { display: flex; }
+  #todo .box { background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px; max-width: 940px; max-height: 88vh; overflow: auto; }
+  #todo h2 { margin: 0 0 8px; font-size: 16px; }
+  #todo table { border-collapse: collapse; width: 100%; }
+  #todo td { padding: 5px 14px 5px 6px; vertical-align: top; border-bottom: 1px solid #2c2f33; }
+  #todo td:first-child { white-space: nowrap; color: var(--tx2); }
+  #todo td:nth-child(2) { white-space: nowrap; }
+  #todo tr[data-id] { cursor: pointer; outline: none; }
+  #todo tr[data-id]:hover td, #todo tr[data-id]:focus td { background: #2d3035; }
+  #todo tr.sel td:nth-child(2) { color: var(--acc); }
+  #todo p { margin: 8px 0; }
+  #btnTodo { color: var(--pred); border-color: var(--pred); }
+  #todoNote { color: var(--pred); margin-bottom: 6px; }
+  #todoNote:empty { display: none; }
+  kbd { background: var(--bg3); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <b id="ttl"></b>
+  <button id="prevPair">&#9664;</button>
+  <select id="pairSel"></select>
+  <button id="nextPair">&#9654;</button>
+  <span id="progress"></span>
+  <button id="btnTodo"></button>
+  <span class="grow"></span>
+  <label><input type="checkbox" id="cbFree"><span id="lbFree"></span></label>
+  <label><input type="checkbox" id="cbRelief"><span id="lbRelief"></span></label>
+  <label id="lbSealsWrap"><input type="checkbox" id="cbSeals" checked><span id="lbSeals"></span></label>
+  <label><input type="checkbox" id="cbMarks" checked><span id="lbMarks"></span></label>
+  <button id="btnSave" class="pri"></button>
+  <button id="btnLoad"></button><input type="file" id="fileLoad" accept=".json,application/json" hidden>
+  <button id="btnLang"></button>
+  <button id="btnHelp">?</button>
+</header>
+<main>
+  <div class="pane" id="paneA"><div class="cap" id="capA"></div><div class="cvw"><canvas id="cvA" tabindex="-1"></canvas><div class="badge" id="bdA"></div></div></div>
+  <div class="pane" id="paneB"><div class="cap" id="capB"></div><div class="cvw"><canvas id="cvB" tabindex="-1"></canvas><div class="badge" id="bdB"></div></div></div>
+  <aside>
+    <section><div id="pairInfo"></div></section>
+    <section><h3 id="hScale"></h3><table class="num" id="nums"></table></section>
+    <section>
+      <div class="row"><button id="bOk" class="pri"></button><button id="bDel"></button></div>
+      <div class="row"><button id="bNew"></button><button id="bUndo"></button></div>
+    </section>
+    <div id="ptsWrap"><h3 id="hPts"></h3><table class="pts" id="pts"></table></div>
+    <section>
+      <div id="todoNote"></div>
+      <div class="row"><span id="hStatus"></span><select id="pairStatus" style="flex:1 1 auto"></select></div>
+      <div class="row"><textarea id="note" rows="1"></textarea></div>
+      <div class="row"><button id="bReset"></button></div>
+      <div class="note" id="autosave" style="margin-top:6px"></div>
+    </section>
+  </aside>
+</main>
+<div id="toast"></div>
+<div id="help"><div class="box" id="helpBox"></div></div>
+<div id="todo"><div class="box" id="todoBox"></div></div>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
